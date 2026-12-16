@@ -37,6 +37,8 @@ export function detectStatementType(sql: string): StatementType {
     case 'DROP':
     case 'TRUNCATE':
     case 'RENAME':
+    // COMMENT ON ... 属于 DDL（对象注释维护），允许 execute() 执行、只读模式拦截
+    case 'COMMENT':
       return 'DDL';
     case 'BEGIN':
     case 'COMMIT':

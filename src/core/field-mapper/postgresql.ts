@@ -101,15 +101,21 @@ const PG_INTERNAL_TYPE_MAP: Record<string, string> = {
   interval: 'interval',
 };
 
-/** 将 pg_type.typname 映射为 information_schema 风格的 data_type */
+/** 将 pg_type.typname / format_type 输出归一化为 information_schema 风格类型名 */
 export function normalizePostgresFieldType(typname: string): string {
-  const lower = typname.toLowerCase();
+  const raw = String(typname ?? '').trim();
+  if (!raw) return raw;
+  const lower = raw.toLowerCase();
+  // typname 数组内部名（_int4 等）
+  if (lower.startsWith('_')) return 'ARRAY';
+  // format_type 输出（带长度/精度、数组后缀或多词标准类型名，如 character varying(100)、timestamp(3) with time zone）
+  // 已是可读标准类型名，原样保留，避免按内部名映射损坏类型
+  if (/[(\[]/.test(raw) || lower.includes(' ')) return raw;
   if (PG_INTERNAL_TYPE_MAP[lower]) return PG_INTERNAL_TYPE_MAP[lower]!;
   if (lower.startsWith('varchar')) return 'character varying';
   if (lower.startsWith('bpchar')) return 'character';
   if (lower.startsWith('numeric')) return 'numeric';
-  if (lower.startsWith('_')) return 'ARRAY';
-  return typname;
+  return raw;
 }
 
 /** information_schema.columns 行 → Field[] */
