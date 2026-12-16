@@ -408,6 +408,14 @@ const schema = await db.getTableSchema('users');
 const json = await db.exportSchemaAsJson();   // 全库结构 → JSON 字符串
 ```
 
+PostgreSQL 元信息说明：
+
+- 元数据全部读取 `pg_catalog`（`pg_class` / `pg_attribute` / `pg_description` / `pg_constraint`），不依赖 `search_path` 与 `::regclass` 文本解析
+- 表注释来自 `obj_description(oid, 'pg_class')`，列注释来自 `pg_description`（`objsubid = attnum`），字段 `field_desc`、`TableSchema.comment` / `columns[].comment` 均自动带出
+- `getTableDDL` 输出完整列定义（`format_type`，含长度/精度）、主键、`COMMENT ON TABLE/VIEW/COLUMN` 语句；视图/物化视图输出 `CREATE VIEW` / `CREATE MATERIALIZED VIEW` 与定义
+- 表名支持 `schema.table` 限定（如 `getTableSchema('app.users')`），未指定时使用配置的 `schema`（默认 `public`）
+- `getAllTableSchemas` 批量读取：整个 schema 固定 5 条 SQL（关系/列/主键/索引/外键，含表达式索引与外键复合列），不再按表逐条查询
+
 MongoDB 的结构检出通过**文档采样**推断（嵌套对象/数组/ObjectId 识别），返回 `kind: 'collection'`，嵌套结构在 `raw.properties` 中递归保留。
 
 ---

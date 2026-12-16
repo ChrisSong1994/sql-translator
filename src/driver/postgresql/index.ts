@@ -1,6 +1,6 @@
 /**
  * PostgreSQL 驱动
- * 元数据：pg_tables / information_schema / pg_type OID 解析
+ * 元数据：pg_catalog（pg_class / pg_attribute / pg_description / pg_constraint）
  * 执行：SELECT 分页（CTE 包装）、DML（rowCount + RETURNING）、DDL 透传
  */
 import knex from 'knex';
@@ -32,10 +32,20 @@ import type {
   TestResult,
   WriteResult,
 } from '../../types/result.js';
-import type { ColumnSchema, ForeignKeySchema, IndexSchema, TableSchema } from '../../types/schema.js';
+import type { TableSchema } from '../../types/schema.js';
 import type { IntrospectTask } from '../../types/task.js';
 import type { TransactionHandle } from '../../types/transaction.js';
 import { PostgresqlPoolHandle, buildPgSslConfig } from './pool.js';
+import {
+  buildPgTableDDL,
+  buildPgTableSchema,
+  listPgTableNames,
+  loadPgDDLStructure,
+  loadPgStructure,
+  loadPgStructures,
+  loadPgTableColumns,
+  parsePgTableName,
+} from './meta.js';
 
 type Knex = Awaited<ReturnType<PostgresqlPoolHandle['getKnex']>>;
 
@@ -100,7 +110,7 @@ export class PostgresqlDriver implements SqlDriver {
           password: config.password,
           database: config.database,
           ssl: buildPgSslConfig(config),
-          connectionTimeoutMillis: 5000,
+          connectionTimeoutMillis: config.connectionTimeoutMillis ?? 15000,
         },
       });
       await k.raw('SELECT 1');
@@ -124,36 +134,16 @@ export class PostgresqlDriver implements SqlDriver {
   async getTableList(pool: PoolHandle): Promise<string[]> {
     const k = await (pool as PostgresqlPoolHandle).getKnex();
     const schema = (pool as PostgresqlPoolHandle).config.schema || 'public';
-    const res = (await k.raw(
-      'SELECT tablename FROM pg_tables WHERE schemaname = ? ORDER BY tablename',
-      [schema],
-    )) as { rows?: Array<{ tablename: string }> };
-    return (res.rows || []).map((r) => r.tablename);
+    return listPgTableNames(k, schema);
   }
 
   async getTableDDL(pool: PoolHandle, table: string): Promise<string> {
-    const k = await (pool as PostgresqlPoolHandle).getKnex();
-    const schema = (pool as PostgresqlPoolHandle).config.schema || 'public';
-    const res = (await k.raw(
-      `SELECT column_name, data_type, character_maximum_length,
-              numeric_precision, numeric_scale, is_nullable, column_default
-       FROM information_schema.columns
-       WHERE table_schema = ? AND table_name = ?
-       ORDER BY ordinal_position`,
-      [schema, table],
-    )) as { rows?: Array<Record<string, unknown>> };
-    const columns = res.rows || [];
-    if (!columns.length) return '';
-    const lines = columns.map((col: any) => {
-      let typeStr = col.data_type;
-      if (col.character_maximum_length) typeStr += `(${col.character_maximum_length})`;
-      if (col.numeric_precision && col.numeric_scale)
-        typeStr += `(${col.numeric_precision},${col.numeric_scale})`;
-      const nullable = col.is_nullable === 'YES' ? '' : ' NOT NULL';
-      const defaultVal = col.column_default ? ` DEFAULT ${col.column_default}` : '';
-      return `  "${col.column_name}" ${typeStr}${nullable}${defaultVal}`;
-    });
-    return `CREATE TABLE "${table}" (\n${lines.join(',\n')}\n);`;
+    const handle = pool as PostgresqlPoolHandle;
+    const k = await handle.getKnex();
+    const { schema, table: tableName } = parsePgTableName(table, handle.config.schema || 'public');
+    const structure = await loadPgDDLStructure(k, schema, tableName);
+    if (!structure || !structure.columns.length) return '';
+    return buildPgTableDDL(structure);
   }
 
   async getPreviewRows(
@@ -171,34 +161,20 @@ export class PostgresqlDriver implements SqlDriver {
   }
 
   async getColumns(pool: PoolHandle, table: string): Promise<Field[]> {
-    const k = await (pool as PostgresqlPoolHandle).getKnex();
-    const schema = (pool as PostgresqlPoolHandle).config.schema || 'public';
-    const res = (await k.raw(
-      `SELECT
-         c.column_name AS "Field",
-         c.data_type AS "Type",
-         c.is_nullable AS "Null",
-         c.column_default AS "Default",
-         col_description(
-           (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass,
-           c.ordinal_position
-         ) AS "Comment",
-         (CASE WHEN EXISTS (
-           SELECT 1 FROM information_schema.table_constraints tc
-           JOIN information_schema.key_column_usage kcu
-             ON tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema = kcu.table_schema
-           WHERE tc.constraint_type = 'PRIMARY KEY'
-             AND tc.table_schema = ?
-             AND kcu.table_name = ?
-             AND kcu.column_name = c.column_name
-         ) THEN 'PRI' ELSE '' END) AS "Key"
-       FROM information_schema.columns c
-       WHERE c.table_schema = ? AND c.table_name = ?
-       ORDER BY c.ordinal_position`,
-      [schema, table, schema, table],
-    )) as { rows?: Array<Record<string, unknown>> };
-    return mapPostgresColumnsToFields((res.rows || []) as any[]);
+    const handle = pool as PostgresqlPoolHandle;
+    const k = await handle.getKnex();
+    const { schema, table: tableName } = parsePgTableName(table, handle.config.schema || 'public');
+    const columns = await loadPgTableColumns(k, schema, tableName);
+    return mapPostgresColumnsToFields(
+      columns.map((col) => ({
+        Field: col.name,
+        Type: col.type,
+        Null: col.notNull ? 'NO' : 'YES',
+        Default: col.defaultExpr ?? null,
+        Comment: col.comment ?? '',
+        Key: col.primaryKey ? 'PRI' : '',
+      })),
+    );
   }
 
   async getRowsCount(pool: PoolHandle, table: string, whereClause?: string): Promise<number> {
@@ -374,143 +350,33 @@ export class PostgresqlDriver implements SqlDriver {
   async getTableSchema(pool: PoolHandle, table: string): Promise<TableSchema> {
     const handle = pool as PostgresqlPoolHandle;
     const k = await handle.getKnex();
-    const schema = handle.config.schema || 'public';
-
-    // 字段（复用 getColumns 的查询，扩展序号与注释）
-    const colRes = (await k.raw(
-      `SELECT
-         c.column_name AS "Field", c.data_type AS "Type", c.is_nullable AS "Null",
-         c.column_default AS "Default", c.ordinal_position,
-         col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position) AS "Comment",
-         (CASE WHEN EXISTS (
-           SELECT 1 FROM information_schema.table_constraints tc
-           JOIN information_schema.key_column_usage kcu
-             ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-           WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = ? AND kcu.table_name = ? AND kcu.column_name = c.column_name
-         ) THEN 'PRI' ELSE '' END) AS "Key"
-       FROM information_schema.columns c
-       WHERE c.table_schema = ? AND c.table_name = ?
-       ORDER BY c.ordinal_position`,
-      [schema, table, schema, table],
-    )) as { rows?: any[] };
-    const columns = colRes.rows || [];
-    if (!columns.length) {
-      throw new SqlEngineError('TABLE_NOT_FOUND', `表 ${table} 不存在`);
+    const { schema, table: tableName } = parsePgTableName(table, handle.config.schema || 'public');
+    const structure = await loadPgStructure(k, schema, tableName);
+    if (!structure || !structure.columns.length) {
+      throw new SqlEngineError('TABLE_NOT_FOUND', `表 ${tableName} 不存在`);
     }
-
-    // 索引
-    const idxRes = (await k.raw(
-      `SELECT i.relname AS index_name, ix.indisunique AS is_unique,
-              x.attname AS column_name, ix.indkey
-       FROM pg_index ix
-       JOIN pg_class t ON t.oid = ix.indrelid
-       JOIN pg_class i ON i.oid = ix.indexrelid
-       JOIN pg_namespace n ON n.oid = t.relnamespace
-       JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
-       JOIN pg_attribute x ON x.attrelid = t.oid AND x.attnum = k.attnum
-       WHERE n.nspname = ? AND t.relname = ?
-       ORDER BY i.relname, k.ord`,
-      [schema, table],
-    )) as { rows?: Array<{ index_name: string; is_unique: boolean; column_name: string }> };
-    const indexMap = new Map<string, IndexSchema>();
-    for (const r of idxRes.rows || []) {
-      let idx = indexMap.get(r.index_name);
-      if (!idx) {
-        idx = { name: r.index_name, unique: r.is_unique, columns: [], type: undefined };
-        indexMap.set(r.index_name, idx);
-      }
-      idx.columns.push(r.column_name);
-    }
-
-    // 外键
-    const fkRes = (await k.raw(
-      `SELECT tc.constraint_name, kcu.column_name AS column_name,
-              ccu.table_name AS ref_table, ccu.column_name AS ref_column,
-              rc.delete_rule, rc.update_rule
-       FROM information_schema.table_constraints tc
-       JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-       JOIN information_schema.constraint_column_usage ccu
-         ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-       JOIN information_schema.referential_constraints rc
-         ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
-       WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = ? AND tc.table_name = ?
-       ORDER BY tc.constraint_name, kcu.ordinal_position`,
-      [schema, table],
-    )) as {
-      rows?: Array<{
-        constraint_name: string;
-        column_name: string;
-        ref_table: string;
-        ref_column: string;
-        delete_rule: string;
-        update_rule: string;
-      }>;
-    };
-    const fkMap = new Map<string, ForeignKeySchema>();
-    for (const r of fkRes.rows || []) {
-      let fk = fkMap.get(r.constraint_name);
-      if (!fk) {
-        fk = {
-          name: r.constraint_name,
-          columns: [],
-          refTable: r.ref_table,
-          refColumns: [],
-          onDelete: r.delete_rule || undefined,
-          onUpdate: r.update_rule || undefined,
-        };
-        fkMap.set(r.constraint_name, fk);
-      }
-      fk.columns.push(r.column_name);
-      fk.refColumns.push(r.ref_column);
-    }
-
-    // 表注释
-    const cmtRes = (await k.raw(
-      `SELECT obj_description((quote_ident(?) || '.' || quote_ident(?))::regclass) AS comment`,
-      [schema, table],
-    )) as { rows?: Array<{ comment?: string }> };
-    const comment = cmtRes.rows?.[0]?.comment || undefined;
-
-    const columnSchemas: ColumnSchema[] = columns.map((c: any) => ({
-      name: c.Field,
-      type: String(c.Type),
-      nullable: c.Null === 'YES',
-      default: c.Default,
-      comment: c.Comment || undefined,
-      primaryKey: String(c.Key || '').toUpperCase() === 'PRI',
-      autoIncrement: false, // PG 无列级 auto_increment 概念（serial 反映在 default）
-      ordinal: Number(c.ordinal_position),
-    }));
-
-    return {
-      name: table,
-      schema,
-      kind: 'table',
-      comment,
-      columns: columnSchemas,
-      indexes: [...indexMap.values()],
-      foreignKeys: [...fkMap.values()],
-      ddl: await this.getTableDDL(handle, table),
-      raw: {},
-    };
+    return buildPgTableSchema(structure);
   }
 
   getAllTableSchemas(pool: PoolHandle, opts?: SchemaOptions): IntrospectTask<TableSchema[]> {
     const handle = pool as PostgresqlPoolHandle;
-    const self = this;
     return createTask<TableSchema[]>(async (ctx) => {
-      const tables = await self.getTableList(handle);
-      const total = tables.length;
+      const k = await handle.getKnex();
+      const schema = handle.config.schema || 'public';
+      // 批量读取：整个 schema 只发 5 条 pg_catalog 查询（列/主键/索引/外键/关系），
+      // 不再按表逐条往返（旧实现每张表 5 条 SQL + DDL 查询）
+      const structures = await loadPgStructures(k, schema);
+      const total = structures.length;
       const schemas: TableSchema[] = [];
-      for (let i = 0; i < tables.length; i++) {
+      for (let i = 0; i < total; i++) {
         if (ctx.isCancelled()) break;
-        ctx.report({ stage: 'introspecting', processed: i, total, message: tables[i] });
-        try {
-          schemas.push(await self.getTableSchema(handle, tables[i]!));
-        } catch {
-          // 单表失败不中断
-        }
+        const structure = structures[i]!;
+        ctx.report({ stage: 'introspecting', processed: i, total, message: structure.relation.name });
+        if (!structure.columns.length) continue;
+        schemas.push(buildPgTableSchema(structure));
+      }
+      if (!ctx.isCancelled() && total > 0) {
+        ctx.report({ stage: 'introspecting', processed: total, total });
       }
       void opts;
       return schemas;
